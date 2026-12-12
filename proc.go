@@ -38,6 +38,7 @@ type proc struct {
 	draining atomic.Bool
 	inflight atomic.Int64
 	exits    atomic.Int64
+	hookFail atomic.Bool // the last start was refused by the pre_start hook
 	pid      atomic.Int64
 	started  atomic.Int64 // unix nanoseconds of the last start
 
@@ -81,26 +82,44 @@ func (discard) Write(b []byte) (int, error) { return len(b), nil }
 
 func (p *proc) label() string { return fmt.Sprintf("%s#%d", p.app.cfg.Name, p.slot) }
 
-// run starts the command and restarts it, with a growing delay, every time it exits.
+// run starts the command and restarts it, with a growing delay, every time it exits. A failing pre_start
+// hook counts as an exit.
 func (p *proc) run() {
 	defer close(p.done)
 	backoff := time.Second
 	for {
 		started := time.Now()
 		p.started.Store(started.UnixNano())
-		cmd := p.command()
-		err := cmd.Start()
-		if err == nil {
-			p.pid.Store(int64(cmd.Process.Pid))
-			waited := make(chan error, 1)
-			go func() { waited <- cmd.Wait() }()
-			select {
-			case err = <-waited:
-			case <-p.stop:
-				p.terminate(cmd, waited)
+		ctx, cancel := p.hookCtx()
+		err := p.hook(ctx, evPreStart)
+		cancel()
+		p.hookFail.Store(err != nil)
+		if err != nil {
+			err = fmt.Errorf("pre_start hook: %w", err)
+		} else {
+			cmd := p.command()
+			if err = cmd.Start(); err == nil {
+				p.pid.Store(int64(cmd.Process.Pid))
+				waited := make(chan error, 1)
+				go func() { waited <- cmd.Wait() }()
+				select {
+				case err = <-waited:
+				case <-p.stop:
+					err = p.terminate(cmd, waited)
+					p.pid.Store(0)
+					p.healthy.Store(false)
+					_ = p.hook(context.Background(), evExit, exitVars(err, true)...)
+					return
+				}
 				p.pid.Store(0)
 				p.healthy.Store(false)
-				return
+				stopped := false
+				select {
+				case <-p.stop:
+					stopped = true
+				default:
+				}
+				_ = p.hook(context.Background(), evExit, exitVars(err, stopped)...)
 			}
 		}
 		p.pid.Store(0)
@@ -128,24 +147,10 @@ func (p *proc) run() {
 }
 
 func (p *proc) command() *exec.Cmd {
-	cfg := p.app.cfg
 	cmd := exec.Command(p.argv[0], p.argv[1:]...)
 	cmd.Dir = p.workdir
-	var others []string
-	if p.app.envPrefixes != nil {
-		others = p.app.envPrefixes()
-	}
-	cmd.Env = baseEnv(os.Environ(), cfg.EnvPrefix, others)
-	for _, kv := range p.env {
-		cmd.Env = append(cmd.Env, p.repl.Replace(kv)) // PYTHONPATH={dir}/deps and the like
-	}
-	if p.release != "" {
-		cmd.Env = append(cmd.Env, "DROVER_DIR="+p.release)
-	}
-	// Last, so nothing above can give two instances the same port.
-	cmd.Env = append(cmd.Env, "PORT="+strconv.Itoa(p.port), "DROVER_APP="+cfg.Name,
-		"DROVER_INDEX="+strconv.Itoa(p.slot), "DROVER_VERSION="+p.version)
-	out := &prefixWriter{prefix: "[" + p.label() + "] ", p: p}
+	cmd.Env = p.environ()
+	out := &prefixWriter{prefix: "[" + p.label() + "] ", keep: p.keep}
 	cmd.Stdout, cmd.Stderr = out, out
 	// Its own process group, so stopping it also stops anything it started.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -154,18 +159,38 @@ func (p *proc) command() *exec.Cmd {
 	return cmd
 }
 
+// environ is the environment of the instance's process, which its hooks get as well.
+func (p *proc) environ() []string {
+	cfg := p.app.cfg
+	var others []string
+	if p.app.envPrefixes != nil {
+		others = p.app.envPrefixes()
+	}
+	env := baseEnv(os.Environ(), cfg.EnvPrefix, others)
+	for _, kv := range p.env {
+		env = append(env, p.repl.Replace(kv)) // PYTHONPATH={dir}/deps and the like
+	}
+	if p.release != "" {
+		env = append(env, "DROVER_DIR="+p.release)
+	}
+	// Last, so nothing above can give two instances the same port.
+	return append(env, "PORT="+strconv.Itoa(p.port), "DROVER_APP="+cfg.Name,
+		"DROVER_INDEX="+strconv.Itoa(p.slot), "DROVER_VERSION="+p.version)
+}
+
 // terminate sends the stop signal to the process group, then SIGKILL if it is still there after stop_timeout.
-func (p *proc) terminate(cmd *exec.Cmd, waited <-chan error) {
+// It returns how the process ended.
+func (p *proc) terminate(cmd *exec.Cmd, waited <-chan error) error {
 	pid := cmd.Process.Pid
 	_ = syscall.Kill(-pid, p.app.cfg.stopSignal)
 	select {
-	case <-waited:
-		return
+	case err := <-waited:
+		return err
 	case <-time.After(p.app.cfg.StopTimeout):
 	}
 	p.app.logf("instance %d still running after %s, killing", p.slot, p.app.cfg.StopTimeout)
 	_ = syscall.Kill(-pid, syscall.SIGKILL)
-	<-waited
+	return <-waited
 }
 
 // shutdown stops the instance for good and waits until it is gone.
@@ -178,7 +203,12 @@ func (p *proc) shutdown() {
 //
 // With ready.path, a process that started counts as healthy only once it passed that path; from then on
 // health.path alone decides. Readiness belongs to one start of the process: a restarted one has to pass again.
+//
+// It also fires the ready, unhealthy and healthy hooks: ready once per start of the process, the other two
+// when a running process that got traffic before changes state.
 func (p *proc) healthLoop() {
+	var readyFor int64 // the start the ready hook ran for
+	was := false       // healthy at the previous check of the same start
 	for {
 		var ok bool
 		wait := p.app.cfg.Health.Interval
@@ -202,6 +232,16 @@ func (p *proc) healthLoop() {
 		default:
 		}
 		p.healthy.Store(ok)
+		if started := p.started.Load(); ok && readyFor != started {
+			readyFor, was = started, true
+			p.hookAsync(evReady)
+		} else if readyFor == started && ok != was && p.pid.Load() != 0 {
+			if was = ok; ok {
+				p.hookAsync(evHealthy)
+			} else {
+				p.hookAsync(evUnhealthy)
+			}
+		}
 		if ok && wait < p.app.cfg.Health.Interval {
 			wait = p.app.cfg.Health.Interval // just became ready: from now on the health check's pace
 		}
@@ -260,6 +300,9 @@ func (p *proc) waitHealthy(timeout time.Duration) error {
 			return nil
 		}
 		if p.exits.Load() >= 2 {
+			if p.hookFail.Load() {
+				return errors.New("its pre_start hook keeps failing")
+			}
 			return errors.New("the process keeps exiting right after start")
 		}
 		if time.Now().After(deadline) {
@@ -317,7 +360,7 @@ var outMu sync.Mutex
 // keeps a copy in the app's log buffer.
 type prefixWriter struct {
 	prefix string
-	p      *proc
+	keep   func(line string)
 	buf    []byte
 }
 
@@ -336,7 +379,7 @@ func (w *prefixWriter) Write(b []byte) (int, error) {
 		os.Stdout.WriteString(w.prefix)
 		os.Stdout.Write(w.buf[:i+1])
 		outMu.Unlock()
-		w.p.keep(string(bytes.TrimRight(w.buf[:i], "\r")))
+		w.keep(string(bytes.TrimRight(w.buf[:i], "\r")))
 		w.buf = w.buf[i+1:]
 	}
 	return len(b), nil

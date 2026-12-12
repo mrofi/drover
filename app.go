@@ -43,6 +43,8 @@ type App struct {
 	// envPrefixes returns the env_prefix of every app drover runs, so an app never gets another one's.
 	envPrefixes func() []string
 
+	hooks sync.WaitGroup // hooks that run in the background (ready, unhealthy, healthy); stop waits for them
+
 	rollMu  sync.Mutex
 	rolling atomic.Bool
 	next    atomic.Uint64
@@ -116,6 +118,7 @@ func (a *App) stop() {
 		go func() { defer wg.Done(); p.shutdown() }()
 	}
 	wg.Wait()
+	a.hooks.Wait()
 }
 
 // spawn starts a new instance of version on a free port. The caller decides when it takes a slot.
@@ -243,6 +246,12 @@ func (a *App) rolloutLocked(target string, envHint bool) error {
 	a.mu.RLock()
 	old := a.version
 	a.mu.RUnlock()
+	if err := a.rolloutHook(evPreRollout, target, old); err != nil {
+		a.metrics.rolloutsFail.Add(1)
+		err = fmt.Errorf("pre_rollout hook: %w", err)
+		_ = a.rolloutHook(evRolloutFailed, target, old, "DROVER_ERROR="+err.Error())
+		return err
+	}
 	a.logf("rollout %s -> %s", old, target)
 	for i := range a.slots {
 		err := a.replace(i, target)
@@ -257,6 +266,7 @@ func (a *App) rolloutLocked(target string, envHint bool) error {
 		}
 		a.metrics.rolloutsFail.Add(1)
 		err = fmt.Errorf("instance %d on version %s: %w", i, target, err)
+		_ = a.rolloutHook(evRolloutFailed, target, old, "DROVER_ERROR="+err.Error())
 		if envHint {
 			err = fmt.Errorf("%w\nnote: the app's environment was changed since the running instances started and this rollout was the first to use it, so the cause may be a variable and not the binary (see `drover env %s`)", err, a.cfg.Name)
 		}
@@ -273,6 +283,7 @@ func (a *App) rolloutLocked(target string, envHint bool) error {
 	}
 	a.metrics.rolloutsOK.Add(1)
 	a.logf("now on %s", target)
+	_ = a.rolloutHook(evPostRollout, target, old)
 	return nil
 }
 

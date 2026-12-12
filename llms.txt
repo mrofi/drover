@@ -122,7 +122,27 @@ apps:
     env: {}                           # extra environment variables
     env_file: ""                      # KEY=VALUE file read at each instance start; wins over env
     env_prefix: ""                    # e.g. KV_: drover's KV_X is X in this app only (see Environment)
+    hooks:                            # commands (string split without a shell, or list); see Hooks
+      pre_start: ""                   # blocks: non-zero = the start failed (retried; a rollout is called off)
+      ready: ""                       # a start of an instance passed ready/health
+      unhealthy: ""                   # a running, healthy instance failed health
+      healthy: ""                     # ... passes again
+      exit: ""                        # process ended; DROVER_EXIT_REASON crash|stop, _CODE, _SIGNAL
+      pre_rollout: ""                 # blocks: non-zero = the rollout is called off
+      post_rollout: ""
+      rollout_failed: ""              # DROVER_ERROR
+      timeout: 30s                    # per run, then the hook's process group is SIGKILLed
 ```
+
+### Hooks
+
+Instance hooks (`pre_start` `ready` `unhealthy` `healthy` `exit`) run with the instance's env and dir and
+`{bin}` `{dir}` `{port}` `{index}` replaced. App hooks (`pre_rollout` `post_rollout` `rollout_failed`) run
+with the app's env plus `DROVER_VERSION` (target) and `DROVER_PREVIOUS_VERSION`; no `PORT`. All get
+`DROVER_EVENT`. `ready`/`unhealthy`/`healthy` run in the background; the others run in line (`exit` delays
+the restart or the stop; `post_rollout`/`rollout_failed` delay the API answer). Output is prefixed
+`[app#i hook event]` in the logs. Metric: `drover_hook_runs_total{app,event,result}`. A rollout refused by
+`pre_start` fails with `its pre_start hook keeps failing` and the hook's last output.
 
 ## Apps added through the API
 
@@ -131,7 +151,7 @@ Only when the server runs with `admin.manage_apps: true`, `--manage-apps` or `DR
 
 | Goal | CLI | HTTP |
 |---|---|---|
-| Add | `drover app add <name> --listen <addr> [--instances n] [--port-base p] [--health /h] [--ready /r] [--folder d] [--binary f] [--env-file f] [--env-prefix P_] [--env K=V]... -- <command>` | `POST /apps` with the config keys as JSON: `{"name","command"(string or list),"listen","instances","port_base","health":{"path","interval","timeout"},"ready":{"path","interval","timeout"},"folder","binary","env_file","env_prefix","env":{},"dir","start_timeout","drain_timeout","stop_timeout","try_duration","stop_signal"}`; durations as strings |
+| Add | `drover app add <name> --listen <addr> [--instances n] [--port-base p] [--health /h] [--ready /r] [--folder d] [--binary f] [--env-file f] [--env-prefix P_] [--env K=V]... -- <command>` | `POST /apps` with the config keys as JSON: `{"name","command"(string or list),"listen","instances","port_base","health":{"path","interval","timeout"},"ready":{"path","interval","timeout"},"folder","binary","env_file","env_prefix","env":{},"dir","start_timeout","drain_timeout","stop_timeout","try_duration","stop_signal","hooks":{"pre_start",...,"timeout"}}`; durations as strings |
 | Remove | `drover app rm <name> [--purge]` | `DELETE /apps/<name>[?purge=true]` |
 | Show its definition | `drover app show <name>` | `GET /apps/<name>/spec` (env names only) |
 | List | `drover app list` | `GET /apps` |

@@ -1751,3 +1751,195 @@ func TestEnvPrefix(t *testing.T) {
 		t.Fatalf("overlapping prefixes in the config: %v", err)
 	}
 }
+
+// hookLog is a file every hook of a test appends one line to: the event and what the hook was told.
+type hookLog struct {
+	t    *testing.T
+	path string
+}
+
+func newHookLog(t *testing.T) *hookLog {
+	return &hookLog{t: t, path: filepath.Join(t.TempDir(), "hooks.log")}
+}
+
+// cmd is a hook that records "event index version reason/previous" and then runs extra (shell).
+func (l *hookLog) cmd(extra string) Command {
+	script := `echo "$DROVER_EVENT i=${DROVER_INDEX:--} v=$DROVER_VERSION prev=${DROVER_PREVIOUS_VERSION:--} exit=${DROVER_EXIT_REASON:--}/${DROVER_EXIT_SIGNAL:--} port=${PORT:--}" >> "$HOOK_LOG"`
+	if extra != "" {
+		script += "; " + extra
+	}
+	return Command{"sh", "-c", script}
+}
+
+func (l *hookLog) lines() []string {
+	raw, _ := os.ReadFile(l.path)
+	return strings.Split(strings.TrimSpace(string(raw)), "\n")
+}
+
+// waitLine waits for a line that starts with prefix and contains every one of parts, after line from.
+// It returns the index of the line found.
+func (l *hookLog) waitLine(from int, prefix string, parts ...string) int {
+	l.t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		lines := l.lines()
+		for i := from; i < len(lines); i++ {
+			ok := strings.HasPrefix(lines[i], prefix+" ")
+			for _, p := range parts {
+				ok = ok && strings.Contains(lines[i], p)
+			}
+			if ok {
+				return i
+			}
+		}
+		if time.Now().After(deadline) {
+			l.t.Fatalf("no hook line %q %v after line %d; log:\n%s", prefix, parts, from, strings.Join(lines, "\n"))
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func TestHooks(t *testing.T) {
+	l := newHookLog(t)
+	unhealthy := filepath.Join(t.TempDir(), "down")
+	h := startDrover(t, func(c *Config) {
+		a := c.Apps[0]
+		a.Instances = 1
+		a.Health.Path = "/ready" // fakeapp fails it while FAKEAPP_NOT_READY names a file that exists
+		a.Env = map[string]string{"HOOK_LOG": l.path, "FAKEAPP_NOT_READY": unhealthy}
+		a.Hooks = HooksConfig{PreStart: l.cmd(""), Ready: l.cmd(""), Unhealthy: l.cmd(""), Healthy: l.cmd(""),
+			Exit: l.cmd(""), PreRollout: l.cmd(""), PostRollout: l.cmd(""), RolloutFailed: l.cmd(`echo "error=$DROVER_ERROR" >> "$HOOK_LOG"`)}
+	})
+	if got := h.d.apps[0].cfg.Hooks.Timeout; got != 30*time.Second {
+		t.Fatalf("hooks.timeout default = %s, want 30s", got)
+	}
+	n := l.waitLine(0, "pre_start", "i=0", "v=builtin", "port=")
+	n = l.waitLine(n, "ready", "i=0", "v=builtin")
+
+	// The health check failing and passing again.
+	os.WriteFile(unhealthy, nil, 0o644)
+	n = l.waitLine(n, "unhealthy", "i=0")
+	os.Remove(unhealthy)
+	n = l.waitLine(n, "healthy", "i=0")
+
+	// A crash: exit with the signal, then a new start with pre_start and ready again.
+	pid := h.status().Instances[0].PID
+	syscall.Kill(int(pid), syscall.SIGKILL)
+	n = l.waitLine(n, "exit", "i=0", "exit=crash/KILL")
+	n = l.waitLine(n, "pre_start", "i=0")
+	n = l.waitLine(n, "ready", "i=0")
+	h.waitFor("the instance back", func() bool { return h.status().Instances[0].State == "healthy" })
+
+	// A rollout: pre_rollout, the new instance starting, the old one stopped, post_rollout.
+	f, _ := os.Open(binV2)
+	code, body := h.do(http.MethodPut, "/apps/web/releases/v2", f)
+	f.Close()
+	if code != 200 {
+		t.Fatalf("upload: %d %s", code, body)
+	}
+	n = l.waitLine(n, "pre_rollout", "i=-", "v=v2", "prev=builtin", "port=-")
+	n = l.waitLine(n, "pre_start", "v=v2")
+	n = l.waitLine(n, "ready", "v=v2")
+	n = l.waitLine(n, "exit", "v=builtin", "exit=stop/")
+	n = l.waitLine(n, "post_rollout", "v=v2", "prev=builtin")
+	if lines := l.lines(); strings.Contains(strings.Join(lines[n:], "\n"), "rollout_failed") {
+		t.Fatalf("rollout_failed ran for a rollout that worked:\n%s", strings.Join(lines, "\n"))
+	}
+
+	code, body = h.do(http.MethodGet, "/metrics", nil)
+	if code != 200 || !strings.Contains(body, `drover_hook_runs_total{app="web",event="pre_start",result="success"} 3`) {
+		t.Fatalf("metrics: %d, want 3 pre_start runs:\n%s", code, body)
+	}
+}
+
+func TestHooksThatFail(t *testing.T) {
+	l := newHookLog(t)
+	h := startDrover(t, func(c *Config) {
+		a := c.Apps[0]
+		a.Env = map[string]string{"HOOK_LOG": l.path}
+		// pre_start refuses v2, pre_rollout refuses a version called bad, a slow exit hook is cut short.
+		a.Hooks = HooksConfig{
+			PreStart:      l.cmd(`echo "pre_start says no to $DROVER_VERSION"; test "$DROVER_VERSION" != v2`),
+			PreRollout:    l.cmd(`test "$DROVER_VERSION" != bad`),
+			RolloutFailed: l.cmd(`echo "error=$DROVER_ERROR" >> "$HOOK_LOG"`),
+			Timeout:       5 * time.Second,
+		}
+	})
+
+	f, _ := os.Open(binV2)
+	code, body := h.do(http.MethodPut, "/apps/web/releases/v2", f)
+	f.Close()
+	if code != 500 || !strings.Contains(body, "pre_start hook") || !strings.Contains(body, "pre_start says no to v2") {
+		t.Fatalf("upload with a refusing pre_start: want 500 naming the hook and its output, got %d %s", code, body)
+	}
+	n := l.waitLine(0, "rollout_failed", "v=v2")
+	if st := h.status(); st.Version != versionBuiltin {
+		t.Fatalf("version changed after a failed pre_start: %+v", st)
+	}
+
+	raw, _ := os.ReadFile(binV2)
+	code, body = h.do(http.MethodPut, "/apps/web/releases/bad", bytes.NewReader(raw))
+	if code != 500 || !strings.Contains(body, "pre_rollout hook") {
+		t.Fatalf("upload with a refusing pre_rollout: want 500 naming the hook, got %d %s", code, body)
+	}
+	l.waitLine(n, "rollout_failed", "v=bad")
+	for _, line := range l.lines() {
+		if strings.HasPrefix(line, "pre_start") && strings.Contains(line, "v=bad") {
+			t.Fatalf("an instance was started although pre_rollout refused: %s", line)
+		}
+	}
+	if versions, pids := h.served(20); !versions["v1"] || len(versions) != 1 || len(pids) != 2 {
+		t.Fatalf("want 2 processes on v1 still serving, got %v %v", versions, pids)
+	}
+
+	// A hook that does not finish is killed at the timeout, with what it started.
+	app := h.d.apps[0]
+	app.cfg.Hooks.Timeout = 300 * time.Millisecond
+	start := time.Now()
+	err := hookRun{event: "x", argv: []string{"sh", "-c", "sleep 30 & sleep 30"}, keep: func(string) {}}.run(t.Context(), app.cfg.Hooks.Timeout)
+	if err == nil || !strings.Contains(err.Error(), "timed out") || time.Since(start) > 5*time.Second {
+		t.Fatalf("hook past its timeout: err %v after %s", err, time.Since(start))
+	}
+}
+
+func TestHooksConfigAndAPI(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "drover.yaml")
+	os.WriteFile(path, []byte(`
+apps:
+  - name: web
+    command: ./app --port {port}
+    listen: ":8080"
+    hooks:
+      pre_start: ./migrate.sh {index}
+      exit: [notify, "{port}"]
+      timeout: 5s
+`), 0o644)
+	cfg, err := loadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hk := cfg.Apps[0].Hooks
+	if strings.Join(hk.PreStart, "|") != "./migrate.sh|{index}" || strings.Join(hk.Exit, "|") != "notify|{port}" || hk.Timeout != 5*time.Second {
+		t.Fatalf("hooks from yaml: %+v", hk)
+	}
+
+	var spec appSpec
+	if err := json.Unmarshal([]byte(`{"name":"x","command":"a","listen":":1","hooks":{"pre_rollout":"check {bin}","ready":["a","b"],"timeout":"2s"}}`), &spec); err != nil {
+		t.Fatal(err)
+	}
+	ac, err := spec.toConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(ac.Hooks.PreRollout, "|") != "check|{bin}" || strings.Join(ac.Hooks.Ready, "|") != "a|b" || ac.Hooks.Timeout != 2*time.Second {
+		t.Fatalf("hooks from the API: %+v", ac.Hooks)
+	}
+	if _, err := (appSpec{Name: "x", Command: Command{"a"}, Listen: ":1", Hooks: hooksSpec{Timeout: "soon"}}).toConfig(); err == nil {
+		t.Fatal("a bad hooks.timeout was accepted")
+	}
+	// apps.json keeps them.
+	raw, _ := json.Marshal(spec)
+	if !strings.Contains(string(raw), `"pre_rollout":["check","{bin}"]`) {
+		t.Fatalf("spec as JSON: %s", raw)
+	}
+}

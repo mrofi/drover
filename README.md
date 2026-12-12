@@ -393,6 +393,7 @@ exit 1. Response codes and JSON shapes are in [`llms.txt`](llms.txt).
 | `DROVER_MANAGE_APPS` | server | `1` or `true`: allow adding and removing apps through the API. |
 | `DROVER_ADMIN` | client | URL of the admin API, default `http://127.0.0.1:9100`. |
 | `PORT`, `DROVER_APP`, `DROVER_INDEX`, `DROVER_VERSION`, `DROVER_DIR` | set for each instance | Its port, app name, instance number, version and, for a folder app, the folder of that version. |
+| `DROVER_EVENT`, `DROVER_EXIT_*`, `DROVER_PREVIOUS_VERSION`, `DROVER_ERROR`, `DROVER_RESTARTS` | set for hooks | See [Hooks](#hooks). |
 
 ### Changing the admin address
 
@@ -520,6 +521,48 @@ curl -X DELETE localhost:9100/apps/web/env
 - **The file must be writable by drover** for the API to edit it (a read-only mounted secret cannot be;
   edit it at its source and `drover restart`). A file drover creates is mode 0600.
 - **Rolling back the binary does not roll back variables.** Versions and environment are independent.
+
+## Hooks
+
+Commands drover runs when something happens to an app or one of its instances. Each is a command like the
+app's own: a list, or a string split into words without a shell. Write `sh -c '...'` for pipes or `$VAR`.
+
+| Event | When | Blocks | Runs as |
+|---|---|---|---|
+| `pre_start` | Before every start of an instance, restarts after a crash included | Yes: the instance starts only after it exits 0 | the instance |
+| `ready` | A start of an instance passed its readiness (or health) check and gets traffic | No | the instance |
+| `unhealthy` | A running instance that was healthy fails its health check | No | the instance |
+| `healthy` | An instance that went `unhealthy` passes again | No | the instance |
+| `exit` | The process of an instance ended: a crash, or drover stopping it | The restart after a crash, and the stop, wait for it | the instance |
+| `pre_rollout` | Before a rollout (upload, activate, rollback, restart, environment change) touches any instance | Yes: a failure calls the rollout off | the app |
+| `post_rollout` | Every instance is on the new version | The API answers after it | the app |
+| `rollout_failed` | A rollout was called off (including by `pre_rollout`) and the instances were put back | The API answers after it | the app |
+
+```yaml
+hooks:
+  pre_start: ./bin/migrate --check       # runs in the instance's directory, with its environment
+  pre_rollout: sh -c './bin/migrate up'  # once per rollout, before any new instance starts
+  exit: sh -c 'curl -s -d "$DROVER_APP#$DROVER_INDEX $DROVER_EXIT_REASON code=$DROVER_EXIT_CODE" "$ALERT_URL"'
+  rollout_failed: sh -c 'curl -s -d "$DROVER_APP $DROVER_VERSION: $DROVER_ERROR" "$ALERT_URL"'
+  timeout: 30s                           # per run; then its process group is killed (default 30s)
+```
+
+- **Instance hooks** get the instance's environment (`PORT`, `DROVER_INDEX`, `DROVER_VERSION`, `env:`,
+  `env_file`, ...), its working directory, and `{bin}` `{dir}` `{port}` `{index}` replaced.
+  `exit` also gets `DROVER_EXIT_REASON` (`crash` or `stop`), `DROVER_EXIT_CODE` (-1 when killed by a
+  signal) and `DROVER_EXIT_SIGNAL` (`KILL`, `TERM`, ... or empty). `DROVER_RESTARTS` is how often the
+  instance exited before.
+- **App hooks** get the app's environment, `DROVER_VERSION` (the target), `DROVER_PREVIOUS_VERSION` (what
+  was running) and, for `rollout_failed`, `DROVER_ERROR`. `{bin}` and `{dir}` are the target's; there is no
+  `PORT` or `{port}`.
+- **Every hook** gets `DROVER_EVENT`. Its output goes to drover's output and the logs endpoint, with
+  `[web#0 hook pre_start]` or `[web hook pre_rollout]` in front. A failure is logged and counted in
+  `drover_hook_runs_total{event,result}`.
+- **A failing `pre_start` counts as a failed start:** the instance is retried with the usual growing delay,
+  and in a rollout the new instance is called off with `its pre_start hook keeps failing` and the hook's
+  last output. The old instances keep serving.
+- **`exit` on a stop delays the stop.** A rollout waits for the old instance's `exit` hook before it moves
+  on. Keep it short, or end it with `&` to leave something running in the background.
 
 ## Adding it to an image
 
@@ -748,7 +791,10 @@ a GitHub release.
   (a header, a bearer token, basic auth, a login in the URL, credentials not following a redirect to
   another host, nothing kept in the version record or the logs), and apps added through the API (the
   switch, adding, refusals, `apps.json`, coming back after a restart on the same version, removing with
-  and without purge, the config winning over a recorded name).
+  and without purge, the config winning over a recorded name), and hooks (every event in order through a
+  start, a failing and passing health check, a crash and a rollout; a refusing `pre_start` and
+  `pre_rollout` calling the rollout off with the old version still serving; a timeout killing the hook's
+  process group; hooks from YAML and the API).
 - On GitHub: CI and the publish workflow ran for `v0.1.0`; the amd64 release binary and the image were
   downloaded and run.
 - By hand: uploads with `curl -T` and `wget --method=PUT`; `curl` on the logs and metrics endpoints;

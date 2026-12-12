@@ -20,6 +20,7 @@ type appMetrics struct {
 	buckets []uint64 // requests at or under each durationBuckets entry (not cumulative)
 	sum     float64
 	count   uint64
+	hooks   map[string]*[2]uint64 // runs of each hook event: [succeeded, failed]
 
 	retries      atomic.Uint64
 	exits        atomic.Uint64
@@ -28,7 +29,23 @@ type appMetrics struct {
 }
 
 func newAppMetrics() *appMetrics {
-	return &appMetrics{codes: map[int]uint64{}, buckets: make([]uint64, len(durationBuckets))}
+	return &appMetrics{codes: map[int]uint64{}, hooks: map[string]*[2]uint64{}, buckets: make([]uint64, len(durationBuckets))}
+}
+
+// hookRan counts one finished run of a hook.
+func (m *appMetrics) hookRan(event string, ok bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := m.hooks[event]
+	if n == nil {
+		n = &[2]uint64{}
+		m.hooks[event] = n
+	}
+	if ok {
+		n[0]++
+	} else {
+		n[1]++
+	}
 }
 
 // observe records one finished request. Upgraded connections (101) are counted but kept out of the
@@ -103,6 +120,22 @@ func (d *Drover) writeMetrics(w io.Writer) {
 	for _, a := range apps {
 		fmt.Fprintf(w, "drover_rollouts_total{app=%q,result=\"success\"} %d\n", a.cfg.Name, a.metrics.rolloutsOK.Load())
 		fmt.Fprintf(w, "drover_rollouts_total{app=%q,result=\"failed\"} %d\n", a.cfg.Name, a.metrics.rolloutsFail.Load())
+	}
+
+	head("drover_hook_runs_total", "counter", "Finished runs of an app's hooks, by event and result.")
+	for _, a := range apps {
+		a.metrics.mu.Lock()
+		events := make([]string, 0, len(a.metrics.hooks))
+		for ev := range a.metrics.hooks {
+			events = append(events, ev)
+		}
+		sort.Strings(events)
+		for _, ev := range events {
+			n := a.metrics.hooks[ev]
+			fmt.Fprintf(w, "drover_hook_runs_total{app=%q,event=%q,result=\"success\"} %d\n", a.cfg.Name, ev, n[0])
+			fmt.Fprintf(w, "drover_hook_runs_total{app=%q,event=%q,result=\"failed\"} %d\n", a.cfg.Name, ev, n[1])
+		}
+		a.metrics.mu.Unlock()
 	}
 
 	statuses := make([]AppStatus, len(apps))

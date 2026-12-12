@@ -78,3 +78,16 @@ apps:
     # Variables of drover's own environment that start with this are given to this app without it, and to
     # no other app: with KV_, KV_S3_BUCKET is S3_BUCKET here. Empty: none.
     env_prefix: ""
+    # Commands run on events (see the README's Hooks). A string is split into words without a shell; use
+    # sh -c '...' for pipes or $VAR. pre_start and pre_rollout block: a failure stops the start or the
+    # rollout. The others only report. Empty: nothing runs.
+    hooks:
+      pre_start: ""       # before every start of an instance (its env, dir, {port} {index} {bin} {dir})
+      ready: ""           # a start of an instance passed ready/health and gets traffic
+      unhealthy: ""       # a running, healthy instance failed its health check
+      healthy: ""         # ... and passes again
+      exit: ""            # its process ended: DROVER_EXIT_REASON crash|stop, DROVER_EXIT_CODE, DROVER_EXIT_SIGNAL
+      pre_rollout: ""     # before a rollout touches any instance: DROVER_VERSION, DROVER_PREVIOUS_VERSION
+      post_rollout: ""    # every instance is on the new version
+      rollout_failed: ""  # the rollout was called off: DROVER_ERROR
+      timeout: 30s        # per run, then its process group is killed

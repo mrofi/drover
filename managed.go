@@ -52,6 +52,20 @@ type appSpec struct {
 	Env          map[string]string `json:"env,omitempty"`
 	EnvFile      string            `json:"env_file,omitempty"`
 	EnvPrefix    string            `json:"env_prefix,omitempty"`
+	Hooks        hooksSpec         `json:"hooks,omitempty"`
+}
+
+// hooksSpec is HooksConfig as JSON: each hook a string or a list of words, the timeout a string.
+type hooksSpec struct {
+	PreStart      Command `json:"pre_start,omitempty"`
+	Ready         Command `json:"ready,omitempty"`
+	Unhealthy     Command `json:"unhealthy,omitempty"`
+	Healthy       Command `json:"healthy,omitempty"`
+	Exit          Command `json:"exit,omitempty"`
+	PreRollout    Command `json:"pre_rollout,omitempty"`
+	PostRollout   Command `json:"post_rollout,omitempty"`
+	RolloutFailed Command `json:"rollout_failed,omitempty"`
+	Timeout       string  `json:"timeout,omitempty"`
 }
 
 type healthSpec struct {
@@ -84,7 +98,10 @@ func (s appSpec) toConfig() (*AppConfig, error) {
 	cfg := &AppConfig{Name: s.Name, Command: append(Command(nil), s.Command...), Binary: s.Binary,
 		Folder: s.Folder, Listen: s.Listen, Instances: s.Instances, PortBase: s.PortBase,
 		Health: HealthConfig{Path: s.Health.Path}, Ready: ReadyConfig{Path: s.Ready.Path}, StopSignal: s.StopSignal, Dir: s.Dir, EnvFile: s.EnvFile,
-		EnvPrefix: s.EnvPrefix}
+		EnvPrefix: s.EnvPrefix,
+		Hooks: HooksConfig{PreStart: s.Hooks.PreStart, Ready: s.Hooks.Ready, Unhealthy: s.Hooks.Unhealthy,
+			Healthy: s.Hooks.Healthy, Exit: s.Hooks.Exit, PreRollout: s.Hooks.PreRollout,
+			PostRollout: s.Hooks.PostRollout, RolloutFailed: s.Hooks.RolloutFailed}}
 	if len(s.Env) > 0 {
 		cfg.Env = map[string]string{}
 		for k, v := range s.Env {
@@ -107,6 +124,7 @@ func (s appSpec) toConfig() (*AppConfig, error) {
 		{"drain_timeout", s.DrainTimeout, &cfg.DrainTimeout},
 		{"stop_timeout", s.StopTimeout, &cfg.StopTimeout},
 		{"try_duration", s.TryDuration, &cfg.TryDuration},
+		{"hooks.timeout", s.Hooks.Timeout, &cfg.Hooks.Timeout},
 	} {
 		if d.in == "" {
 			continue
