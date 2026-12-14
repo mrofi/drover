@@ -134,6 +134,35 @@ apps:
       timeout: 30s                    # per run, then the hook's process group is SIGKILLed
 ```
 
+### Security
+
+Per app `security:` (all optional), checked by the load balancer in this order: `deny`/`allow` CIDRs (403),
+CORS preflight (`cors.origins`; 204 or 403, before auth), `auth` (401), `rate_limit` (429 + Retry-After),
+`max_body` (413), `max_concurrent` (503). Also `secure_headers: true` and `headers: {}` (replace the app's).
+```yaml
+security:
+  trusted_proxies: [10.0.0.0/8]       # only these may set the client IP via X-Forwarded-For (read right to left)
+  client_ip_header: ""                # or CF-Connecting-IP / X-Real-IP
+  allow: []                           # empty = everyone
+  deny: []
+  auth:                               # secrets as literal or env:NAME (unset var = refused)
+    mode: any                         # any | all ; each headers entry, bearer, basic = one method
+    headers: [{name: X-Api-Key, values: [env:K]}]
+    bearer: [env:T]
+    basic: [{user: admin, password: env:P}]
+    pass_credentials: false           # default strips checked headers before the app
+    exempt: [/health, /public/*]
+  rate_limit: {requests: 100, per: 1m, burst: 100, by: ip}   # by: ip | header:Name ; in memory
+  max_body: 10MB
+  max_concurrent: 200
+  cors: {origins: [https://a.example], methods: [], headers: [], expose: [], credentials: false, max_age: 10m}
+```
+Live, no restart: `drover security <app>` (GET, literal secrets `***`), `security put <app> <json|yaml file>`
+(PUT), `security patch <app> '<json>'` (PATCH: merge; null removes a part; secrets kept), `security deny|allow
+<app> <cidr>... [--remove]`, `security reset <app>` (DELETE: back to config). Endpoint `/apps/<app>/security`.
+Saved in `<data>/<app>/security.json` (0600), wins over config until reset. Invalid change = 400, nothing
+changes. Metric `drover_security_rejections_total{app,reason}`. API-added apps take `"security":{...}` too.
+
 ### Hooks
 
 Instance hooks (`pre_start` `ready` `unhealthy` `healthy` `exit`) run with the instance's env and dir and
@@ -151,7 +180,7 @@ Only when the server runs with `admin.manage_apps: true`, `--manage-apps` or `DR
 
 | Goal | CLI | HTTP |
 |---|---|---|
-| Add | `drover app add <name> --listen <addr> [--instances n] [--port-base p] [--health /h] [--ready /r] [--folder d] [--binary f] [--env-file f] [--env-prefix P_] [--env K=V]... -- <command>` | `POST /apps` with the config keys as JSON: `{"name","command"(string or list),"listen","instances","port_base","health":{"path","interval","timeout"},"ready":{"path","interval","timeout"},"folder","binary","env_file","env_prefix","env":{},"dir","start_timeout","drain_timeout","stop_timeout","try_duration","stop_signal","hooks":{"pre_start",...,"timeout"}}`; durations as strings |
+| Add | `drover app add <name> --listen <addr> [--instances n] [--port-base p] [--health /h] [--ready /r] [--folder d] [--binary f] [--env-file f] [--env-prefix P_] [--env K=V]... -- <command>` | `POST /apps` with the config keys as JSON: `{"name","command"(string or list),"listen","instances","port_base","health":{"path","interval","timeout"},"ready":{"path","interval","timeout"},"folder","binary","env_file","env_prefix","env":{},"dir","start_timeout","drain_timeout","stop_timeout","try_duration","stop_signal","hooks":{"pre_start",...,"timeout"},"security":{...}}`; durations as strings |
 | Remove | `drover app rm <name> [--purge]` | `DELETE /apps/<name>[?purge=true]` |
 | Show its definition | `drover app show <name>` | `GET /apps/<name>/spec` (env names only) |
 | List | `drover app list` | `GET /apps` |

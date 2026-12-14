@@ -43,6 +43,11 @@ type App struct {
 	// envPrefixes returns the env_prefix of every app drover runs, so an app never gets another one's.
 	envPrefixes func() []string
 
+	guard       atomic.Pointer[guard] // the security in force; swapped whole when it changes
+	secMu       sync.Mutex            // serializes changes of the security
+	secOverride bool                  // the security in force was set through the API
+	open        atomic.Int64          // requests open on the load balancer, for max_concurrent
+
 	hooks sync.WaitGroup // hooks that run in the background (ready, unhealthy, healthy); stop waits for them
 
 	rollMu  sync.Mutex
@@ -68,6 +73,9 @@ func newApp(cfg *AppConfig, dataDir, cacheDir string, logLines int) (*App, error
 	a.healthClient = &http.Client{
 		Transport:     &http.Transport{DisableKeepAlives: true},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	if err := a.loadSecurity(); err != nil {
+		return nil, err
 	}
 	st := store.loadState()
 	a.version, a.previous = st.Current, st.Previous

@@ -40,6 +40,24 @@ func main() {
 	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, "%s %s %d\n", version, *port, os.Getpid())
 	})
+	// /header returns one request header as the app received it, and /body how many bytes the body had.
+	// /frame sets X-Frame-Options itself, to check that the load balancer's own header replaces it.
+	http.HandleFunc("/header", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintln(w, r.Header.Get(r.URL.Query().Get("name")))
+	})
+	http.HandleFunc("/body", func(w http.ResponseWriter, r *http.Request) {
+		n, err := io.Copy(io.Discard, r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
+			return
+		}
+		fmt.Fprintln(w, n)
+	})
+	http.HandleFunc("/frame", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Frame-Options", "ALLOWALL")
+		w.Header().Set("Access-Control-Allow-Origin", "https://evil.example")
+		fmt.Fprintln(w, "framed")
+	})
 	http.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) { fmt.Fprintln(w, "ok") })
 	// /ready fails while the file named by FAKEAPP_NOT_READY exists: a dependency that is down.
 	http.HandleFunc("/ready", func(w http.ResponseWriter, r *http.Request) {

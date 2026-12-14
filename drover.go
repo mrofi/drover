@@ -94,7 +94,7 @@ func (d *Drover) listenApp(a *App) error {
 	e.Pre(func(echo.HandlerFunc) echo.HandlerFunc {
 		return func(c echo.Context) error {
 			began := time.Now()
-			a.ServeHTTP(c.Response(), c.Request())
+			a.guard.Load().serve(c.Response(), c.Request(), &a.open, a.metrics.rejected, a)
 			code := c.Response().Status
 			if !c.Response().Committed {
 				// Nothing was written through the response: the connection was upgraded and handed over,

@@ -564,6 +564,90 @@ hooks:
 - **`exit` on a stop delays the stop.** A rollout waits for the old instance's `exit` hook before it moves
   on. Keep it short, or end it with `&` to leave something running in the background.
 
+## Security
+
+Each app's load balancer can check requests before they reach an instance. Every part is optional; without
+`security:` every request goes through as before. Checks run in this order, and the first that fails answers:
+
+| Check | Answer |
+|---|---|
+| Client IP: `deny`, then `allow` | 403 |
+| CORS preflight from an origin not in `cors.origins` | 403 (an allowed one gets 204, without auth) |
+| `auth` | 401 with `WWW-Authenticate` |
+| `rate_limit` | 429 with `Retry-After` |
+| `max_body` | 413 |
+| `max_concurrent` | 503 with `Retry-After: 1` |
+
+```yaml
+security:
+  trusted_proxies: [10.0.0.0/8]   # whose X-Forwarded-For is believed; everyone else is judged by their address
+  client_ip_header: ""            # default X-Forwarded-For; or CF-Connecting-IP, X-Real-IP (only from trusted proxies)
+  allow: [203.0.113.0/24, 198.51.100.7]   # empty: everyone
+  deny: [203.0.113.66]                    # wins over allow
+  auth:
+    mode: any                     # any: one method is enough. all: every one is needed
+    headers:                      # each entry is one method
+      - name: X-Api-Key
+        values: [env:API_KEY_1, env:API_KEY_2]
+    bearer: [env:SERVICE_TOKEN]   # Authorization: Bearer <token>
+    basic:                        # Authorization: Basic; the browser asks for it
+      - {user: admin, password: env:ADMIN_PASSWORD}
+    realm: ""                     # shown in the browser's prompt; default the app's name
+    pass_credentials: false       # default: the checked headers are removed before the app sees the request
+    exempt: [/health, /public/*]  # no credentials needed: exact path, or everything under a prefix
+  rate_limit:
+    requests: 100                 # per client, on average...
+    per: 1m                       # ...per this (default 1s)
+    burst: 20                     # default: requests
+    by: ip                        # or header:X-Api-Key (a request without it counts by IP)
+  max_body: 10MB                  # 512KiB, 1G or bytes
+  max_concurrent: 200             # open requests on the app at once, WebSockets included
+  secure_headers: true            # X-Content-Type-Options, X-Frame-Options: SAMEORIGIN, Referrer-Policy
+  headers:                        # set on every response, replacing the app's own header of that name
+    Strict-Transport-Security: max-age=31536000
+  cors:
+    origins: [https://app.example.com]   # or ["*"]
+    methods: [GET, POST]          # default GET HEAD POST PUT PATCH DELETE
+    headers: []                   # allowed request headers; default whatever the browser asks for
+    expose: []
+    credentials: false
+    max_age: 10m
+```
+
+- **Secrets:** write `env:NAME` to read a value from drover's environment. A variable that is not set
+  stops the app from starting, and a change using it is refused, rather than letting anyone in. Values
+  are compared in constant time.
+- **Client IP:** it is the connecting address unless that address is in `trusted_proxies`. Then
+  `X-Forwarded-For` is read from the right, skipping trusted proxies, so a client cannot get in by
+  writing its own `X-Forwarded-For`. Without a proxy in front, leave `trusted_proxies` empty.
+- **`mode: all`** cannot need both `bearer` and `basic`, as both use the `Authorization` header.
+- **Rate limits:** a token bucket per client, held in memory. It starts over when drover restarts or the
+  security changes.
+- **CORS:** with `cors`, drover's `Access-Control-*` headers replace the app's. A 401 or 429 carries them
+  too, so a page can read why it failed.
+- **Metric:** `drover_security_rejections_total{app,reason}`, with reason one of `ip`, `cors`, `auth`,
+  `rate_limit`, `max_body` or `max_concurrent`.
+
+### Changing it while drover runs
+
+A change takes effect at once, without a restart and without touching the instances. It is saved in
+`<data>/<app>/security.json` (mode 0600) and wins over the config file until it is reset.
+
+| Goal | CLI | HTTP |
+|---|---|---|
+| Show (literal secrets as `***`) | `drover security <app>` | `GET /apps/<app>/security` |
+| Replace | `drover security put <app> <file.json\|.yaml>` | `PUT /apps/<app>/security` |
+| Change a part | `drover security patch <app> '{"rate_limit":{"requests":10}}'` | `PATCH /apps/<app>/security` |
+| Block or unblock an address | `drover security deny <app> 203.0.113.9 [--remove]` | `PATCH` with the whole `deny` list |
+| Only let some in | `drover security allow <app> 10.0.0.0/8 [--remove]` | `PATCH` with the whole `allow` list |
+| Back to the config file | `drover security reset <app>` | `DELETE /apps/<app>/security` |
+
+A `PATCH` replaces the keys it names, merges objects, and keeps the rest, secrets included. `null`
+removes a part (`{"auth":null}`), and a list is replaced whole. A change that does not check out (bad
+CIDR, unknown key, `***` sent back as a secret, an `env:` variable that is not set) is refused with 400,
+and the security in force stays as it was. Literal secrets in `security.json` are stored as written, so
+prefer `env:NAME`.
+
 ## Adding it to an image
 
 ```dockerfile
@@ -702,6 +786,8 @@ drover llms
 ## What it does not do
 
 - TLS. Put it behind your platform's HTTPS or a proxy.
+- A web application firewall, OAuth/OIDC or per-user accounts. `security` is simple gatekeeping (addresses,
+  shared keys, limits); put an identity-aware proxy in front for more.
 - Raw TCP. The load balancer speaks HTTP/1.1 to the instances.
 - Sticky sessions.
 - Building. A folder version is used as it arrives; build it in CI.
@@ -794,7 +880,11 @@ a GitHub release.
   and without purge, the config winning over a recorded name), and hooks (every event in order through a
   start, a failing and passing health check, a crash and a rollout; a refusing `pre_start` and
   `pre_rollout` calling the rollout off with the old version still serving; a timeout killing the hook's
-  process group; hooks from YAML and the API).
+  process group; hooks from YAML and the API), and security (header, bearer and basic auth with `any`
+  and `all`, exempt paths, credentials removed, IP allow and deny behind trusted proxies and a forged
+  `X-Forwarded-For`, rate limits per header, `max_body`, `max_concurrent`, secure and custom headers
+  replacing the app's, CORS preflights and headers on a 401, and changes through the API: redaction,
+  patch keeping secrets, refusals leaving it as it was, `security.json` read again on a restart, reset).
 - On GitHub: CI and the publish workflow ran for `v0.1.0`; the amd64 release binary and the image were
   downloaded and run.
 - By hand: uploads with `curl -T` and `wget --method=PUT`; `curl` on the logs and metrics endpoints;

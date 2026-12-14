@@ -21,6 +21,7 @@ type appMetrics struct {
 	sum     float64
 	count   uint64
 	hooks   map[string]*[2]uint64 // runs of each hook event: [succeeded, failed]
+	rejects map[string]uint64     // requests the security turned away, by reason
 
 	retries      atomic.Uint64
 	exits        atomic.Uint64
@@ -29,7 +30,7 @@ type appMetrics struct {
 }
 
 func newAppMetrics() *appMetrics {
-	return &appMetrics{codes: map[int]uint64{}, hooks: map[string]*[2]uint64{}, buckets: make([]uint64, len(durationBuckets))}
+	return &appMetrics{codes: map[int]uint64{}, hooks: map[string]*[2]uint64{}, rejects: map[string]uint64{}, buckets: make([]uint64, len(durationBuckets))}
 }
 
 // hookRan counts one finished run of a hook.
@@ -46,6 +47,13 @@ func (m *appMetrics) hookRan(event string, ok bool) {
 	} else {
 		n[1]++
 	}
+}
+
+// rejected counts one request the app's security turned away.
+func (m *appMetrics) rejected(reason string) {
+	m.mu.Lock()
+	m.rejects[reason]++
+	m.mu.Unlock()
 }
 
 // observe records one finished request. Upgraded connections (101) are counted but kept out of the
@@ -134,6 +142,20 @@ func (d *Drover) writeMetrics(w io.Writer) {
 			n := a.metrics.hooks[ev]
 			fmt.Fprintf(w, "drover_hook_runs_total{app=%q,event=%q,result=\"success\"} %d\n", a.cfg.Name, ev, n[0])
 			fmt.Fprintf(w, "drover_hook_runs_total{app=%q,event=%q,result=\"failed\"} %d\n", a.cfg.Name, ev, n[1])
+		}
+		a.metrics.mu.Unlock()
+	}
+
+	head("drover_security_rejections_total", "counter", "Requests the app's security turned away, by reason (ip, cors, auth, rate_limit, max_body, max_concurrent).")
+	for _, a := range apps {
+		a.metrics.mu.Lock()
+		reasons := make([]string, 0, len(a.metrics.rejects))
+		for r := range a.metrics.rejects {
+			reasons = append(reasons, r)
+		}
+		sort.Strings(reasons)
+		for _, r := range reasons {
+			fmt.Fprintf(w, "drover_security_rejections_total{app=%q,reason=%q} %d\n", a.cfg.Name, r, a.metrics.rejects[r])
 		}
 		a.metrics.mu.Unlock()
 	}

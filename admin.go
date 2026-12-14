@@ -95,6 +95,32 @@ func (d *Drover) adminRoutes(e *echo.Echo) {
 			return editEnv(current, change), nil
 		}))
 	}))
+	// Security: takes effect at once, without a restart. PUT replaces it, PATCH merges a part into it, DELETE
+	// goes back to the configuration. Saved in the data directory.
+	g.GET("/apps/:app/security", d.withApp(func(c echo.Context, a *App) error {
+		return c.JSON(http.StatusOK, a.securityStatus())
+	}))
+	for _, m := range []string{http.MethodPut, http.MethodPatch} {
+		g.Add(m, "/apps/:app/security", d.withApp(func(c echo.Context, a *App) error {
+			body, err := io.ReadAll(io.LimitReader(c.Request().Body, 1<<20+1))
+			if err != nil || len(body) > 1<<20 {
+				return echo.NewHTTPError(http.StatusBadRequest, "the body must be readable and at most 1 MiB")
+			}
+			if err := a.setSecurity(body, c.Request().Method == http.MethodPatch); err != nil {
+				if strings.HasPrefix(err.Error(), "saving it") {
+					return echo.NewHTTPError(http.StatusInternalServerError, err.Error())
+				}
+				return echo.NewHTTPError(http.StatusBadRequest, err.Error())
+			}
+			return c.JSON(http.StatusOK, a.securityStatus())
+		}))
+	}
+	g.DELETE("/apps/:app/security", d.withApp(func(c echo.Context, a *App) error {
+		if err := a.resetSecurity(); err != nil {
+			return echo.NewHTTPError(http.StatusInternalServerError, err.Error())
+		}
+		return c.JSON(http.StatusOK, a.securityStatus())
+	}))
 	g.POST("/apps/:app/restart", d.withApp(func(c echo.Context, a *App) error {
 		current, _ := a.versions()
 		return d.activate(c, a, current)

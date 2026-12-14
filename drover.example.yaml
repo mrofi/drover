@@ -91,3 +91,25 @@ apps:
       post_rollout: ""    # every instance is on the new version
       rollout_failed: ""  # the rollout was called off: DROVER_ERROR
       timeout: 30s        # per run, then its process group is killed
+    # Checked by the load balancer before a request reaches an instance (see the README's Security). Every
+    # part is optional. Secrets as env:NAME are read from drover's environment. Changeable while drover runs
+    # with `drover security ...`; such a change is saved and wins over this until `drover security reset`.
+    security:
+      trusted_proxies: []     # whose X-Forwarded-For (or client_ip_header) is believed
+      client_ip_header: ""    # default X-Forwarded-For
+      allow: []               # CIDRs or IPs; empty: everyone
+      deny: []                # wins over allow
+      # auth:
+      #   mode: any           # any | all
+      #   headers: [{name: X-Api-Key, values: [env:API_KEY]}]
+      #   bearer: [env:TOKEN]
+      #   basic: [{user: admin, password: env:ADMIN_PASSWORD}]
+      #   realm: ""
+      #   pass_credentials: false
+      #   exempt: [/health]
+      # rate_limit: {requests: 100, per: 1m, burst: 100, by: ip}   # by: ip | header:Name
+      max_body: 0             # e.g. 10MB; 0: no limit
+      max_concurrent: 0       # 0: no limit
+      secure_headers: false
+      headers: {}
+      # cors: {origins: [https://app.example.com], methods: [], headers: [], expose: [], credentials: false, max_age: 10m}

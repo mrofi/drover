@@ -12,6 +12,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
+
+	"gopkg.in/yaml.v3"
 )
 
 // runClient implements the subcommands that talk to a running drover, for images that have no curl.
@@ -37,6 +39,8 @@ func runClient(cmd string, args []string) error {
 		return call(http.MethodGet, "/apps/"+app, nil, "")
 	case "env":
 		return runEnv(args)
+	case "security":
+		return runSecurity(args)
 	case "app":
 		return runApp(args)
 	case "logs":
@@ -293,22 +297,7 @@ func runEnv(all []string) error {
 }
 
 func call(method, path string, body io.Reader, contentType string) error {
-	base := strings.TrimRight(os.Getenv("DROVER_ADMIN"), "/")
-	if base == "" {
-		base = "http://127.0.0.1:9100"
-	}
-	req, err := http.NewRequest(method, base+path, body)
-	if err != nil {
-		return err
-	}
-	if contentType != "" {
-		req.Header.Set("Content-Type", contentType)
-	}
-	if t := os.Getenv("DROVER_TOKEN"); t != "" {
-		// Not Authorization: that stays free for a proxy's login, e.g. DROVER_ADMIN=https://user:pass@host.
-		req.Header.Set("X-Drover-Token", t)
-	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := request(method, path, body, contentType)
 	if err != nil {
 		return err
 	}
@@ -328,4 +317,135 @@ func call(method, path string, body io.Reader, contentType string) error {
 	}
 	os.Stdout.Write(raw)
 	return nil
+}
+
+// getJSON reads a JSON answer of the admin API into out.
+func getJSON(path string, out any) error {
+	resp, err := request(http.MethodGet, path, nil, "")
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode >= 300 {
+		return errors.New(resp.Status + ": " + strings.TrimSpace(string(raw)))
+	}
+	return json.Unmarshal(raw, out)
+}
+
+func request(method, path string, body io.Reader, contentType string) (*http.Response, error) {
+	base := strings.TrimRight(os.Getenv("DROVER_ADMIN"), "/")
+	if base == "" {
+		base = "http://127.0.0.1:9100"
+	}
+	req, err := http.NewRequest(method, base+path, body)
+	if err != nil {
+		return nil, err
+	}
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	if t := os.Getenv("DROVER_TOKEN"); t != "" {
+		// Not Authorization: that stays free for a proxy's login, e.g. DROVER_ADMIN=https://user:pass@host.
+		req.Header.Set("X-Drover-Token", t)
+	}
+	return http.DefaultClient.Do(req)
+}
+
+// runSecurity implements `drover security ...`.
+func runSecurity(args []string) error {
+	usage := errors.New("usage: drover security <app> | security put <app> <file.json|.yaml> | security patch <app> <json|file> | security reset <app> | security deny|allow <app> <ip|cidr>... [--remove]")
+	if len(args) == 0 {
+		return usage
+	}
+	if len(args) == 1 {
+		return call(http.MethodGet, "/apps/"+url.PathEscape(args[0])+"/security", nil, "")
+	}
+	sub, app := args[0], args[1]
+	path := "/apps/" + url.PathEscape(app) + "/security"
+	switch sub {
+	case "reset":
+		return call(http.MethodDelete, path, nil, "")
+	case "put", "patch":
+		if len(args) != 3 {
+			return usage
+		}
+		body, err := securityBody(args[2], sub == "put")
+		if err != nil {
+			return err
+		}
+		method := http.MethodPut
+		if sub == "patch" {
+			method = http.MethodPatch
+		}
+		return call(method, path, bytes.NewReader(body), "application/json")
+	case "deny", "allow":
+		var addrs []string
+		remove := false
+		for _, a := range args[2:] {
+			if a == "--remove" || a == "-remove" {
+				remove = true
+			} else {
+				addrs = append(addrs, a)
+			}
+		}
+		if len(addrs) == 0 {
+			return usage
+		}
+		var st SecurityStatus
+		if err := getJSON(path, &st); err != nil {
+			return err
+		}
+		list := st.Security.Deny
+		if sub == "allow" {
+			list = st.Security.Allow
+		}
+		list = editList(list, addrs, remove)
+		body, _ := json.Marshal(map[string][]string{sub: list})
+		return call(http.MethodPatch, path, bytes.NewReader(body), "application/json")
+	}
+	return usage
+}
+
+// editList adds the items that are not in list yet, or with remove takes them out.
+func editList(list, items []string, remove bool) []string {
+	drop := map[string]bool{}
+	for _, it := range items {
+		drop[it] = true
+	}
+	out := []string{}
+	for _, it := range list {
+		if !drop[it] {
+			out = append(out, it)
+		}
+	}
+	if !remove {
+		out = append(out, items...)
+	}
+	return out
+}
+
+// securityBody reads a security configuration from a file (JSON, or YAML as in drover.yaml) or, for a
+// patch, from the argument itself when it is a JSON object. YAML is checked here; JSON by the server.
+func securityBody(arg string, fileOnly bool) ([]byte, error) {
+	if !fileOnly && strings.HasPrefix(strings.TrimSpace(arg), "{") {
+		return []byte(arg), nil
+	}
+	raw, err := os.ReadFile(arg)
+	if err != nil {
+		return nil, err
+	}
+	if t := bytes.TrimSpace(raw); len(t) > 0 && t[0] == '{' {
+		return raw, nil
+	}
+	if !fileOnly {
+		return nil, errors.New("a patch must be JSON (a YAML file can be sent whole with put)")
+	}
+	var cfg SecurityConfig
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	dec.KnownFields(true)
+	if err := dec.Decode(&cfg); err != nil {
+		return nil, fmt.Errorf("%s: %w", arg, err)
+	}
+	return json.Marshal(cfg)
 }

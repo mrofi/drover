@@ -77,6 +77,8 @@ type AppConfig struct {
 	Dir       string `yaml:"dir"`
 	// Hooks are commands run on events of the app and its instances (see HooksConfig).
 	Hooks HooksConfig `yaml:"hooks"`
+	// Security is checked by the load balancer before a request reaches an instance (see SecurityConfig).
+	Security *SecurityConfig `yaml:"security"`
 
 	stopSignal syscall.Signal
 	folderMode bool
@@ -336,6 +338,9 @@ func (a *AppConfig) normalize(index int) error {
 	setDefault(&a.Ready.Interval, 250*time.Millisecond)
 	setDefault(&a.Ready.Timeout, a.Health.Timeout)
 	setDefault(&a.Hooks.Timeout, 30*time.Second)
+	if _, err := compileSecurity(a.Name, a.Security); err != nil {
+		return fmt.Errorf("security: %w", err)
+	}
 	for _, p := range []*string{&a.Health.Path, &a.Ready.Path} {
 		if *p != "" && !strings.HasPrefix(*p, "/") {
 			*p = "/" + *p

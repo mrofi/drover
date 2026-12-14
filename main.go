@@ -39,6 +39,11 @@ Client (talks to a running drover; DROVER_ADMIN, default http://127.0.0.1:9100, 
   drover env unset <app> KEY... [--file] [--no-restart]
   drover env clear <app> [--no-restart]              drop every override
   drover env put <app> <file> [--no-restart]         replace the app's env_file
+  drover security <app>                              what the load balancer checks (secrets as ***)
+  drover security put <app> <file.json|.yaml>        replace it, at once and without a restart
+  drover security patch <app> '{"rate_limit":{"requests":10}}'   change part of it (null removes a part)
+  drover security deny|allow <app> <ip|cidr>... [--remove]
+  drover security reset <app>                        back to the config file's
   drover logs <app> [-f] [--tail n] [--instance n]
   drover metrics
   drover fetch <app> --url <url> [--version v] [--sha256 sum] [--no-activate]

@@ -53,6 +53,7 @@ type appSpec struct {
 	EnvFile      string            `json:"env_file,omitempty"`
 	EnvPrefix    string            `json:"env_prefix,omitempty"`
 	Hooks        hooksSpec         `json:"hooks,omitempty"`
+	Security     *SecurityConfig   `json:"security,omitempty"`
 }
 
 // hooksSpec is HooksConfig as JSON: each hook a string or a list of words, the timeout a string.
@@ -101,7 +102,8 @@ func (s appSpec) toConfig() (*AppConfig, error) {
 		EnvPrefix: s.EnvPrefix,
 		Hooks: HooksConfig{PreStart: s.Hooks.PreStart, Ready: s.Hooks.Ready, Unhealthy: s.Hooks.Unhealthy,
 			Healthy: s.Hooks.Healthy, Exit: s.Hooks.Exit, PreRollout: s.Hooks.PreRollout,
-			PostRollout: s.Hooks.PostRollout, RolloutFailed: s.Hooks.RolloutFailed}}
+			PostRollout: s.Hooks.PostRollout, RolloutFailed: s.Hooks.RolloutFailed},
+		Security: s.Security.clone()}
 	if len(s.Env) > 0 {
 		cfg.Env = map[string]string{}
 		for k, v := range s.Env {
@@ -410,6 +412,7 @@ func (d *Drover) manageRoutes(g *echo.Group) {
 		}
 		sort.Strings(names)
 		spec.Env = nil
+		spec.Security = spec.Security.redacted()
 		var buf bytes.Buffer
 		enc := json.NewEncoder(&buf)
 		enc.SetIndent("", "  ")

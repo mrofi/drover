@@ -63,8 +63,9 @@ func newProc(app *App, slot, port int, version string, argv, env []string) *proc
 			pr.Out.Header["X-Forwarded-For"] = pr.In.Header["X-Forwarded-For"]
 			pr.SetXForwarded()
 		},
-		Transport:     app.transport,
-		FlushInterval: -1, // stream: SSE and chunked responses are passed on as they arrive
+		ModifyResponse: func(resp *http.Response) error { fixResponse(resp); return nil },
+		Transport:      app.transport,
+		FlushInterval:  -1, // stream: SSE and chunked responses are passed on as they arrive
 		// The error is handed back to the load balancer, which decides between a retry and a 502.
 		ErrorHandler: func(_ http.ResponseWriter, r *http.Request, err error) {
 			if dst, ok := r.Context().Value(proxyErrKey{}).(*error); ok {
